@@ -1,0 +1,11 @@
+# Stillo Backup: a restore point of the system before pacman removes packages (Settings > Backup turns this on or off).
+[Trigger]
+Operation = Remove
+Type = Package
+Target = *
+
+[Action]
+Description = Saving a restore point of the system...
+When = PreTransaction
+Exec = @LIBEXEC@/stillo-backup-helper hook remove
+NeedsTargets

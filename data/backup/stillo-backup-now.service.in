@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up files with Stillo Backup now
+Documentation=file:///usr/share/doc/stillo-backup/BACKUP.md
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/stillo-backup --run
+Nice=5
+IOSchedulingClass=best-effort
+IOSchedulingPriority=7

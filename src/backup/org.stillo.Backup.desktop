@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Backups
+GenericName=Backup and Restore
+Comment=Bring back files from your backups, or take the system back to before an update
+Exec=stillo-backup
+Icon=stillo-backup
+Terminal=false
+Categories=GTK;System;Utility;Archiving;
+Keywords=backup;restore;time;machine;snapshot;restore point;rollback;restic;history;
+StartupNotify=true

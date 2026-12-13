@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up files with Stillo Backup when one is due
+
+[Timer]
+OnStartupSec=10min
+OnUnitInactiveSec=15min
+Persistent=false
+
+[Install]
+WantedBy=timers.target

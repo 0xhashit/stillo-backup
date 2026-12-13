@@ -1,0 +1,63 @@
+/* Stillo Backups. Loaded after settings.css, whose cards, rows, icon tiles and tints it uses as they are. Neutral
+ * greys and the blue accent of the Stillo theme; no other colours. */
+
+.bk-page { padding: 18px 22px 20px; }
+.bk-header .bk-switcher button { min-width: 112px; padding: 3px 14px; }
+
+/* The status card at the top: a large tile, a title and one line. */
+.bk-status { padding: 14px 18px; }
+.bk-status-title { font-size: 13pt; font-weight: 600; }
+.fg-icon-tile.bk-large { border-radius: 11px; }
+.fg-icon-tile.bk-tinted image { color: white; }
+.fg-icon-tile.bk-large.bk-tinted { box-shadow: 0 2px 8px alpha(black, 0.18); }
+progressbar.bk-bar trough { min-height: 6px; border-radius: 3px; background: alpha(@theme_fg_color, 0.12); border: none; }
+progressbar.bk-bar progress { min-height: 6px; border-radius: 3px; background: @theme_selected_bg_color; border: none; }
+
+/* The browser: path crumbs, the list and the action bar. */
+.bk-browser { padding: 0; }
+.bk-tools { padding: 8px 10px; }
+.bk-tools entry { border-radius: 8px; }
+button.bk-crumb { padding: 3px 8px; min-height: 0; border: none; box-shadow: none; background: transparent;
+  color: alpha(@theme_fg_color, 0.70); border-radius: 7px; }
+button.bk-crumb:hover { background: alpha(@theme_fg_color, 0.07); }
+button.bk-crumb.bk-crumb-current { color: @theme_fg_color; font-weight: 600; }
+.bk-crumb-sep { color: alpha(@theme_fg_color, 0.35); }
+treeview.bk-list { background: transparent; }
+treeview.bk-list:selected { background: alpha(@theme_selected_bg_color, 0.85); color: @theme_selected_fg_color; }
+treeview.bk-list header button { background: transparent; border: none; box-shadow: none;
+  border-bottom: 1px solid alpha(@theme_fg_color, 0.08); color: alpha(@theme_fg_color, 0.55); font-size: 0.88em;
+  font-weight: 600; padding: 4px 10px; }
+.bk-actions { padding: 10px 12px; }
+.bk-actions button { min-width: 92px; border-radius: 8px; font-weight: 600; }
+.bk-hint { color: alpha(@theme_fg_color, 0.55); font-size: 0.9em; }
+.bk-empty-title { font-size: 14pt; font-weight: 600; }
+.bk-hero-title { font-size: 20pt; font-weight: 700; letter-spacing: -0.3px; }
+.bk-footnote { color: alpha(@theme_fg_color, 0.55); font-size: 0.9em; padding: 0 4px; }
+
+/* The timeline: days, and a dot on a line for each backup. */
+.bk-timeline-card { padding: 0; }
+.bk-timeline-head { font-weight: 700; padding: 12px 16px 6px; }
+list.bk-timeline { background: transparent; padding: 0 8px 10px; }
+list.bk-timeline row.bk-day { padding: 10px 8px 3px; background: transparent; }
+.bk-day-title { font-size: 0.85em; font-weight: 700; color: alpha(@theme_fg_color, 0.55); }
+list.bk-timeline row.bk-tick { padding: 5px 8px 5px 10px; border-radius: 7px; margin: 0;
+  border-left: 2px solid alpha(@theme_fg_color, 0.10); border-top-left-radius: 0; border-bottom-left-radius: 0;
+  background: transparent; outline: none; }
+list.bk-timeline row.bk-tick:hover { background: alpha(@theme_fg_color, 0.06); }
+list.bk-timeline row.bk-tick:selected { background: alpha(@theme_selected_bg_color, 0.16); color: @theme_fg_color;
+  border-left-color: @theme_selected_bg_color; }
+.bk-dot { min-width: 9px; min-height: 9px; border-radius: 5px; background: alpha(@theme_fg_color, 0.30); }
+list.bk-timeline row.bk-tick:selected .bk-dot { background: @theme_selected_bg_color;
+  box-shadow: 0 0 0 3px alpha(@theme_selected_bg_color, 0.25); }
+.bk-time { font-feature-settings: 'tnum'; }
+list.bk-timeline row.bk-tick:selected .bk-time { font-weight: 600; }
+.bk-latest { font-size: 0.78em; font-weight: 700; color: @theme_selected_bg_color; }
+
+/* Restore points. */
+.bk-row-title { font-weight: 600; }
+.bk-pending { border-color: alpha(@theme_selected_bg_color, 0.55); background: alpha(@theme_selected_bg_color, 0.07); }
+.bk-dialog { padding: 18px 22px; }
+.bk-dialog-title { font-size: 14pt; font-weight: 700; }
+.bk-group-title { font-weight: 700; }
+.bk-change { padding: 7px 14px; }
+.bk-change-name { font-weight: 600; }

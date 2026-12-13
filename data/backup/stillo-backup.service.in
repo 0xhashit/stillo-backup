@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up files with Stillo Backup
+Documentation=file:///usr/share/doc/stillo-backup/BACKUP.md
+
+[Service]
+Type=oneshot
+ExecStart=@BINDIR@/stillo-backup --run --scheduled
+Nice=10
+IOSchedulingClass=idle
+CPUSchedulingPolicy=batch

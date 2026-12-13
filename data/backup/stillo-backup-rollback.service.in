@@ -1,0 +1,20 @@
+[Unit]
+Description=Go back to a Stillo restore point
+Documentation=file:///usr/share/doc/stillo-backup/BACKUP.md
+DefaultDependencies=no
+Requires=local-fs.target
+After=local-fs.target
+Before=sysinit.target shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/var/lib/stillo-backup/rollback
+# Restart once the system files are back. Exit status 75 (nothing was restored) does not restart.
+SuccessAction=reboot
+
+[Service]
+Type=oneshot
+ExecStart=@LIBEXEC@/stillo-backup-helper boot-restore
+StandardOutput=journal+console
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=sysinit.target

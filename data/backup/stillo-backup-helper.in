@@ -1,0 +1,598 @@
+#!/usr/bin/env bash
+# Stillo Backup: system restore points.
+#
+# A restore point is a copy of the system (everything but people's home folders) taken before each update by
+# pacman, or by hand from Settings > Backup or the Backups app. On a Btrfs system disk it is a read-only
+# snapshot that takes almost no space; on any other file system it is an rsync copy in a folder the person
+# chose (usually on another disk), where files that did not change are hard links to the previous copy.
+# Rolling back puts the system files of a restore point back:
+#   - Btrfs, system on a named subvolume (such as @, mounted by name): the subvolume is swapped for a
+#     writable copy of the snapshot at once, and the next start uses it. The old system stays as
+#     @stillo-before-rollback-<time> until the next restore point is made.
+#   - Btrfs at the top of the file system (the Stillo installer's layout) and rsync copies: the files are
+#     copied back early in the next start, before any service runs, and the computer restarts once more.
+# Kernels and boot images in a separate /boot (the EFI partition) are saved with each restore point and put
+# back too, so the kernel always matches its modules.
+#
+# As root (pacman's hook, the boot-time service, or Settings and the Backups app through pkexec):
+#   hook update|remove      the pacman hooks: make a "Before updating ..." restore point (package names on stdin)
+#   create [DESCRIPTION]    make a restore point now
+#   delete ID               remove a restore point
+#   rollback ID             go back to a restore point (finishes at the next start)
+#   cancel-rollback         forget a rollback that has not happened yet
+#   own-folder PATH         make PATH on a removable disk and give it to the person who asked (pkexec)
+#   set KEY VALUE           restore_points auto|on|off, keep 2..50, location PATH|"" , min_interval MINUTES
+#   boot-restore            the boot-time service: copy a restore point back, then restart
+# As anyone:
+#   status                  key=value lines for Settings and the Backups app
+#   list                    one "point=ID|unix time|kind|description|packages|kernel" line per restore point
+#   changes ID              what rolling back would change: "pkg NAME OLD NEW" lines (OLD empty = removed later)
+#
+# Progress for the apps: "PROGRESS <fraction> <text>" lines, then "DONE" or "ERROR <message>".
+set -uo pipefail
+export LC_ALL=C
+
+conf=@SYSCONFDIR@/stillo/backup.conf
+state_dir=/var/lib/stillo-backup
+pending=$state_dir/rollback
+log=/var/log/stillo-backup.log
+run_dir=/run/stillo-backup
+top_mnt=$run_dir/top
+
+restore_points=auto
+keep=5
+location=
+min_interval=10
+read_conf() {
+    [[ -r $conf ]] || return 0
+    local key value
+    while IFS='=' read -r key value; do
+        case $key in
+            restore_points) [[ $value =~ ^(auto|on|off)$ ]] && restore_points=$value ;;
+            keep) [[ $value =~ ^[0-9]+$ ]] && ((value >= 2 && value <= 50)) && keep=$value ;;
+            location) [[ -z $value || $value == /* ]] && location=$value ;;
+            min_interval) [[ $value =~ ^[0-9]+$ ]] && min_interval=$value ;;
+        esac
+    done < <(grep -E '^[a-z_]+=' "$conf")
+}
+read_conf
+
+die() { echo "ERROR $*"; echo "stillo-backup-helper: $*" >&2; exit 1; }
+need_root() { [[ $EUID -eq 0 ]] || die "This needs administrator rights."; }
+logline() { [[ $EUID -eq 0 ]] && printf '%s %s\n' "$(date -Is)" "$*" >>"$log"; return 0; }
+
+take_lock() {
+    mkdir -p "$run_dir"
+    exec 9>"$run_dir/lock"
+    flock -w "${1:-300}" 9 || die "Another restore point is being made or restored."
+}
+
+# ---- where restore points live ---------------------------------------------------------------------------------
+
+root_fs() { findmnt -no FSTYPE / 2>/dev/null; }
+# The subvolume / is mounted from: "/" at the top of the file system, or a path such as "/@".
+root_subvol() {
+    local opts; opts=$(findmnt -no OPTIONS / 2>/dev/null)
+    local s; s=$(tr ',' '\n' <<<"$opts" | sed -n 's/^subvol=//p')
+    echo "${s:-/}"
+}
+# A named subvolume can be swapped only when the boot loader and fstab name it, not its number.
+mounted_by_name() {
+    ! grep -qE 'subvolid=' /proc/cmdline 2>/dev/null &&
+        ! awk '$2 == "/" { print $4 }' /etc/fstab 2>/dev/null | grep -q 'subvolid='
+}
+
+# btrfs | rsync | off, and why when off.
+mode=off
+mode_reason=
+store=
+decide_mode() {
+    local fs; fs=$(root_fs)
+    if [[ $restore_points == off ]]; then
+        mode=off; mode_reason="Restore points are turned off."
+    elif [[ $fs == btrfs ]] && command -v btrfs >/dev/null; then
+        mode=btrfs
+    elif [[ -n $location ]]; then
+        mode=rsync
+    else
+        mode=off
+        if [[ $fs == btrfs ]]; then
+            mode_reason="Restore points on Btrfs need btrfs-progs."
+        else
+            mode_reason="Choose a disk for restore points: the system disk ($fs) cannot make snapshots."
+        fi
+    fi
+    if [[ $mode == rsync ]] && ! command -v rsync >/dev/null; then
+        mode=off; mode_reason="Restore points need rsync."
+    fi
+}
+
+# Mount the top of the Btrfs file system that holds /, for a system on a named subvolume.
+mount_top() {
+    mountpoint -q "$top_mnt" && return 0
+    local dev; dev=$(findmnt -no SOURCE / | sed 's/\[.*\]$//')
+    mkdir -p "$top_mnt"
+    mount -o subvolid=5 "$dev" "$top_mnt"
+}
+
+# The folder that holds the restore points, made when missing (as root). Prints nothing when unknown.
+find_store() {
+    decide_mode
+    case $mode in
+        btrfs)
+            if [[ $(root_subvol) == / ]]; then
+                # The installer's layout: / is the top. /.snapshots is a subvolume of its own, so snapshots of /
+                # never contain other snapshots.
+                if [[ ! -d /.snapshots ]]; then
+                    [[ $EUID -eq 0 ]] || return 0
+                    btrfs subvolume create /.snapshots >>"$log" 2>&1 || return 0
+                fi
+                store=/.snapshots/stillo
+            else
+                [[ $EUID -eq 0 ]] || { store=; return 0; }
+                mount_top || return 0
+                if [[ ! -d $top_mnt/@stillo-snapshots ]]; then
+                    btrfs subvolume create "$top_mnt/@stillo-snapshots" >>"$log" 2>&1 || return 0
+                fi
+                store=$top_mnt/@stillo-snapshots
+            fi
+            ;;
+        rsync)
+            # A disk that is not connected: never make the folder on the system disk instead.
+            [[ -d $location ]] && store=$location/stillo-restore-points || store=
+            ;;
+        *) store= ;;
+    esac
+    [[ -n $store && $EUID -eq 0 ]] && mkdir -p "$store" && chmod 0755 "$store"
+    return 0
+}
+
+# Directories that are never part of a restore point: people's files, runtime and pseudo file systems, caches,
+# logs (so that a rollback keeps the log of what went wrong) and the restore points themselves.
+excludes() {
+    cat <<EOF
+/dev/*
+/proc/*
+/sys/*
+/run/*
+/tmp/*
+/mnt/*
+/media/*
+/home/*
+/root/*
+/lost+found
+/swapfile
+/swap/*
+/.snapshots/*
+/var/tmp/*
+/var/log/*
+/var/cache/pacman/pkg/*
+/var/lib/stillo-backup/*
+/var/lib/pacman/db.lck
+/var/lib/systemd/coredump/*
+/var/lib/flatpak/repo/tmp/*
+EOF
+    [[ -n $location ]] && echo "$location/*"
+    # A separate /boot or /efi (the EFI partition) is saved and put back on its own; on the system disk it is
+    # part of the copy.
+    mountpoint -q /boot && echo "/boot/*"
+    mountpoint -q /efi && echo "/efi/*"
+    # Subvolumes inside a Btrfs / are empty folders in its snapshots: leave their contents alone.
+    if [[ $(root_fs) == btrfs && $(root_subvol) == / ]]; then
+        btrfs subvolume list -o / 2>/dev/null | sed -n 's/.* path //p' | sed 's#^<FS_TREE>/##; s#^#/#; s#$#/*#'
+    fi
+    return 0
+}
+
+# ---- reading restore points ------------------------------------------------------------------------------------
+
+info_get() { sed -n "s/^$2=//p" "$1/info" 2>/dev/null | head -1; }
+
+points() {
+    [[ -n $store && -d $store ]] || return 0
+    local d
+    for d in "$store"/*/; do
+        d=${d%/}
+        [[ -f $d/info ]] && echo "$d"
+    done | sort
+}
+
+cmd_status() {
+    find_store
+    local fs; fs=$(root_fs)
+    echo "filesystem=$fs"
+    echo "restore_points=$restore_points"
+    echo "mode=$mode"
+    [[ -n $mode_reason ]] && echo "reason=$mode_reason"
+    echo "keep=$keep"
+    echo "location=$location"
+    echo "min_interval=$min_interval"
+    echo "subvolume=$(root_subvol)"
+    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name; then
+        echo "rollback=swap"
+    else
+        echo "rollback=copy"
+    fi
+    if [[ -f $pending ]]; then
+        echo "pending=$(cat "$pending")"
+    fi
+    # A rollback that finished at the last start (the file is written just before that restart).
+    if [[ -f $state_dir/restored ]]; then
+        local btime; btime=$(awk '/^btime/ {print $2}' /proc/stat)
+        if (($(stat -c %Y "$state_dir/restored") >= btime - 900)); then
+            echo "restored=$(cut -d' ' -f1 "$state_dir/restored")"
+        fi
+    fi
+    if [[ -n $location ]]; then
+        local free; free=$(df -Pk "$location" 2>/dev/null | awk 'NR==2 {print $4}')
+        [[ -n $free ]] && echo "location_free=$((free * 1024))"
+        echo "location_mount=$(findmnt -no TARGET -T "$location" 2>/dev/null)"
+        echo "location_present=$([[ -d $location ]] && echo yes || echo no)"
+    fi
+    for other in snap-pac timeshift-autosnap; do
+        pacman -Qq "$other" &>/dev/null && echo "other=$other"
+    done
+    # Only the first lines of status are cheap; the count needs the store.
+    if [[ -n $store ]]; then
+        echo "count=$(points | wc -l)"
+    elif [[ $mode == btrfs && $EUID -ne 0 ]]; then
+        echo "count=unknown"
+    fi
+}
+
+cmd_list() {
+    find_store
+    if [[ -z $store && $mode == btrfs ]]; then
+        # A system on a named subvolume keeps restore points at the top, which only root can mount. The index
+        # file, written by root after each change, lets everyone read the list.
+        [[ -f $state_dir/index ]] && cat "$state_dir/index"
+        return 0
+    fi
+    local d
+    while read -r d; do
+        printf 'point=%s|%s|%s|%s|%s|%s\n' "$(basename "$d")" "$(info_get "$d" time)" "$(info_get "$d" kind)" \
+            "$(info_get "$d" description)" "$(info_get "$d" packages)" "$(info_get "$d" kernel)"
+    done < <(points)
+}
+
+write_index() {
+    [[ $EUID -eq 0 && -n $store ]] || return 0
+    mkdir -p "$state_dir"
+    cmd_list >"$state_dir/index.new" 2>/dev/null && mv "$state_dir/index.new" "$state_dir/index"
+    chmod 0644 "$state_dir/index"
+}
+
+cmd_changes() {
+    local id=$1
+    [[ $id =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "No such restore point."
+    find_store
+    local list
+    if [[ -n $store && -f $store/$id/packages.txt ]]; then
+        list=$store/$id/packages.txt
+    elif [[ -f $state_dir/packages/$id.txt ]]; then
+        list=$state_dir/packages/$id.txt
+    else
+        die "The package list of this restore point is missing."
+    fi
+    # Each package whose version differs: "pkg NAME THEN NOW"; THEN "-" = installed later, NOW "-" = removed later.
+    # A missing side is "-" (an empty field would merge with the next one when awk splits the line).
+    join -a1 -a2 -e - -o 0,1.2,2.2 <(sort "$list") <(pacman -Q | sort) |
+        awk '$2 != $3 { printf "pkg %s %s %s\n", $1, $2, $3 }'
+}
+
+# ---- making restore points -------------------------------------------------------------------------------------
+
+save_extras() {
+    local dir=$1
+    pacman -Q >"$dir/packages.txt" 2>/dev/null
+    mkdir -p "$state_dir/packages"
+    cp "$dir/packages.txt" "$state_dir/packages/$(basename "$dir").txt"
+    # Kernels and their boot images on a separate /boot (the EFI partition) are not in the snapshot.
+    if mountpoint -q /boot; then
+        mkdir -p "$dir/boot"
+        local f
+        for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do
+            [[ -f $f && $f != *-fallback.img ]] && cp -a "$f" "$dir/boot/"
+        done
+    fi
+}
+
+describe_targets() {
+    # pacman passes the package names on stdin (NeedsTargets).
+    local verb=${1:-updating}
+    local -a names=()
+    local n
+    while read -r n; do [[ -n $n ]] && names+=("$n"); done
+    local count=${#names[@]}
+    if ((count == 0)); then
+        echo "Before a software change"
+    elif ((count == 1)); then
+        echo "Before $verb ${names[0]}"
+    elif ((count == 2)); then
+        echo "Before $verb ${names[0]} and ${names[1]}"
+    else
+        # Name the packages people know first.
+        local -a known=() rest=()
+        for n in "${names[@]}"; do
+            case $n in
+                linux|linux-lts|linux-zen|nvidia*|mesa|systemd|glibc|stillo|firefox|chromium|gnome-shell|plasma-workspace) known+=("$n") ;;
+                *) rest+=("$n") ;;
+            esac
+        done
+        local -a shown=("${known[@]}" "${rest[@]}")
+        echo "Before $verb ${shown[0]}, ${shown[1]} and $((count - 2)) more"
+    fi
+}
+
+make_point() {
+    local kind=$1 description=$2
+    find_store
+    [[ $mode != off ]] || die "${mode_reason:-Restore points are off.}"
+    [[ -n $store ]] || die "The place for restore points could not be prepared."
+    local id; id=$(date +%Y%m%d-%H%M%S)
+    local dir=$store/$id
+    [[ -e $dir ]] && { sleep 1; id=$(date +%Y%m%d-%H%M%S); dir=$store/$id; }
+    mkdir -p "$dir"
+    logline "create $id ($kind): $description"
+    echo "PROGRESS 0.1 Saving the list of installed software"
+    save_extras "$dir"
+    if [[ $mode == btrfs ]]; then
+        echo "PROGRESS 0.4 Taking a snapshot of the system"
+        local src=/
+        [[ $(root_subvol) != / ]] && src=$top_mnt/$(root_subvol | sed 's#^/##')
+        if ! btrfs subvolume snapshot -r "$src" "$dir/snapshot" >>"$log" 2>&1; then
+            rm -rf "$dir"
+            die "The snapshot could not be taken."
+        fi
+    else
+        [[ -d $location ]] || die "The disk for restore points is not connected."
+        local free; free=$(df -Pk "$store" | awk 'NR==2 {print $4}')
+        ((free > 2 * 1024 * 1024)) || { rm -rf "$dir"; die "Less than 2 GB is free on the disk for restore points."; }
+        echo "PROGRESS 0.2 Copying the system"
+        local prev; prev=$(points | grep -v "/$id\$" | tail -1)
+        local -a link=()
+        [[ -n $prev && -d $prev/snapshot ]] && link=(--link-dest="$prev/snapshot")
+        # -x: only the system disk; /boot is saved separately above.
+        if ! rsync -aHAXx --numeric-ids --delete "${link[@]}" --exclude-from=<(excludes) / "$dir/snapshot/" >>"$log" 2>&1; then
+            local rc=$?
+            # 24: files vanished while copying, harmless for a running system.
+            if ((rc != 24)); then
+                rm -rf "$dir"
+                die "Copying the system failed (rsync $rc)."
+            fi
+        fi
+    fi
+    {
+        echo "time=$(date +%s)"
+        echo "kind=$kind"
+        echo "description=${description//|/ }"
+        echo "packages=$(wc -l <"$dir/packages.txt")"
+        echo "kernel=$(uname -r)"
+        echo "mode=$mode"
+        echo "subvolume=$(root_subvol)"
+    } >"$dir/info"
+    echo "PROGRESS 0.9 Removing old restore points"
+    prune
+    write_index
+    echo "$id" >"$state_dir/last"
+    logline "created $id"
+}
+
+remove_point() {
+    local dir=$1
+    if [[ -d $dir/snapshot ]] && btrfs subvolume show "$dir/snapshot" &>/dev/null; then
+        btrfs subvolume delete "$dir/snapshot" >>"$log" 2>&1 || return 1
+    fi
+    rm -rf "$dir"
+    rm -f "$state_dir/packages/$(basename "$dir").txt"
+}
+
+prune() {
+    # Automatic restore points beyond "keep" go, oldest first; ones made by hand stay until removed by hand.
+    local -a autos=()
+    local d
+    while read -r d; do
+        [[ $(info_get "$d" kind) == manual ]] || autos+=("$d")
+    done < <(points)
+    local extra=$((${#autos[@]} - keep))
+    local i
+    for ((i = 0; i < extra; i++)); do
+        logline "prune ${autos[i]}"
+        remove_point "${autos[i]}"
+    done
+    # The previous system of a rollback by swap is kept until the next restore point.
+    if [[ $mode == btrfs && $(root_subvol) != / ]] && mountpoint -q "$top_mnt"; then
+        for d in "$top_mnt"/@stillo-before-rollback-*; do
+            [[ -d $d ]] || continue
+            btrfs subvolume delete "$d" >>"$log" 2>&1
+        done
+    fi
+}
+
+cmd_hook() {
+    need_root
+    decide_mode
+    if [[ $mode == off ]]; then
+        cat >/dev/null
+        return 0
+    fi
+    local verb=updating
+    [[ ${1-} == remove ]] && verb=removing
+    local description; description=$(describe_targets "$verb")
+    # Several pacman runs in a row (an AUR helper builds one package after another) make one restore point.
+    if [[ -f $state_dir/last ]] && ((min_interval > 0)); then
+        local last; last=$(stat -c %Y "$state_dir/last")
+        if (($(date +%s) - last < min_interval * 60)); then
+            echo ":: The restore point from $(date -d @"$last" +%H:%M) is recent enough."
+            return 0
+        fi
+    fi
+    take_lock 60
+    # A failed restore point never stops the update.
+    if out=$(make_point update "$description" 2>&1); then
+        echo ":: Saved a restore point: $description"
+    else
+        echo ":: No restore point was saved: $(grep '^ERROR' <<<"$out" | sed 's/^ERROR //')"
+    fi
+    return 0
+}
+
+# ---- rolling back ----------------------------------------------------------------------------------------------
+
+restore_boot_files() {
+    local dir=$1
+    [[ -d $dir/boot ]] && mountpoint -q /boot || return 0
+    local f
+    for f in "$dir"/boot/*; do
+        [[ -f $f ]] && cp -a "$f" /boot/
+    done
+}
+
+cmd_rollback() {
+    need_root
+    local id=$1
+    [[ $id =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "No such restore point."
+    take_lock
+    find_store
+    local dir=$store/$id
+    [[ -n $store && -f $dir/info && -d $dir/snapshot ]] || die "This restore point is missing."
+    logline "rollback $id requested"
+    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name; then
+        echo "PROGRESS 0.2 Making a restore point of the system as it is now"
+        (make_point manual "Before going back to $(date -d @"$(info_get "$dir" time)" '+%-d %B %Y, %H:%M')") >/dev/null 2>&1 ||
+            true
+        echo "PROGRESS 0.6 Swapping the system"
+        local name; name=$(root_subvol | sed 's#^/##')
+        local old=$top_mnt/@stillo-before-rollback-$(date +%Y%m%d-%H%M%S)
+        mv "$top_mnt/$name" "$old" || die "The system could not be moved aside."
+        if ! btrfs subvolume snapshot "$dir/snapshot" "$top_mnt/$name" >>"$log" 2>&1; then
+            mv "$old" "$top_mnt/$name"
+            die "The restore point could not be copied."
+        fi
+        # The snapshot was taken while pacman held its lock (the pacman hook).
+        rm -f "$top_mnt/$name/var/lib/pacman/db.lck"
+        restore_boot_files "$dir"
+        echo "swap $id" >"$pending"
+        logline "rollback $id by swap, old system at $old"
+    else
+        echo "PROGRESS 0.5 Preparing the rollback for the next start"
+        mkdir -p "$state_dir"
+        echo "$id" >"$pending"
+        systemctl enable stillo-backup-rollback.service >>"$log" 2>&1 || die "The rollback could not be planned."
+        logline "rollback $id planned for the next start"
+    fi
+    echo "PROGRESS 1 Restart to finish"
+    echo "DONE"
+}
+
+cmd_cancel() {
+    need_root
+    take_lock
+    if [[ -f $pending && $(cat "$pending") == swap* ]]; then
+        die "The system was already swapped; go back to a newer restore point instead."
+    fi
+    rm -f "$pending"
+    systemctl disable stillo-backup-rollback.service >>"$log" 2>&1
+    logline "rollback cancelled"
+    echo "DONE"
+}
+
+# Early in the start (stillo-backup-rollback.service, before sysinit): copy the system back, then restart.
+cmd_boot_restore() {
+    need_root
+    systemctl disable stillo-backup-rollback.service >>"$log" 2>&1
+    # 75: nothing was restored, so the unit does not restart the computer (SuccessAction).
+    [[ -f $pending ]] || exit 75
+    local id; id=$(cat "$pending")
+    rm -f "$pending"
+    [[ $id =~ ^[0-9]{8}-[0-9]{6}$ ]] || exit 75
+    find_store
+    local dir=$store/$id
+    if [[ -z $store || ! -d $dir/snapshot ]]; then
+        logline "boot-restore $id: restore point missing"
+        echo "stillo-backup: the restore point $id is missing; nothing was changed." >/dev/kmsg
+        exit 75
+    fi
+    echo "stillo-backup: going back to the restore point $id" >/dev/kmsg
+    plymouth display-message --text="Going back to an earlier version of the system…" 2>/dev/null
+    logline "boot-restore $id"
+    rsync -aHAXx --numeric-ids --delete --exclude-from=<(excludes) "$dir/snapshot/" / >>"$log" 2>&1
+    local rc=$?
+    restore_boot_files "$dir"
+    # A restore point made by pacman's hook holds pacman's lock of that moment; nothing runs pacman now.
+    rm -f /var/lib/pacman/db.lck
+    sync
+    logline "boot-restore $id finished ($rc)"
+    echo "$id $rc" >"$state_dir/restored"
+    # The unit restarts the computer (SuccessAction=reboot); D-Bus is not running yet for systemctl.
+    exit 0
+}
+
+cmd_set() {
+    need_root
+    local key=$1 value=${2-}
+    case $key in
+        restore_points) [[ $value =~ ^(auto|on|off)$ ]] || die "auto, on or off" ;;
+        keep) [[ $value =~ ^[0-9]+$ ]] && ((value >= 2 && value <= 50)) || die "keep is 2 to 50" ;;
+        min_interval) [[ $value =~ ^[0-9]+$ ]] || die "minutes" ;;
+        location)
+            if [[ -n $value ]]; then
+                [[ $value == /* && -d $value ]] || die "That folder does not exist."
+                [[ $(findmnt -no FSTYPE -T "$value") =~ ^(ext4|ext3|xfs|btrfs|f2fs|jfs|nilfs2)$ ]] ||
+                    die "Restore points need a Linux file system (ext4, Btrfs, XFS); this disk cannot keep file owners and links."
+            fi
+            ;;
+        *) die "Unknown setting $key" ;;
+    esac
+    take_lock
+    mkdir -p "$(dirname "$conf")"
+    local tmp; tmp=$(mktemp "$conf.XXXXXX")
+    { [[ -f $conf ]] && grep -v "^$key=" "$conf"; printf '%s=%s\n' "$key" "$value"; } >"$tmp"
+    chmod 0644 "$tmp"
+    mv "$tmp" "$conf"
+    logline "set $key=$value"
+    echo "DONE"
+}
+
+case ${1-} in
+    status) cmd_status ;;
+    list) cmd_list ;;
+    changes) cmd_changes "${2-}" ;;
+    hook) cmd_hook "${2-}" ;;
+    create)
+        need_root
+        take_lock
+        make_point manual "${2:-Made by hand}"
+        echo "DONE"
+        ;;
+    delete)
+        need_root
+        [[ ${2-} =~ ^[0-9]{8}-[0-9]{6}$ ]] || die "No such restore point."
+        take_lock
+        find_store
+        [[ -n $store && -d $store/$2 ]] || die "This restore point is missing."
+        echo "PROGRESS 0.5 Removing the restore point"
+        remove_point "$store/$2" || die "The restore point could not be removed."
+        write_index
+        logline "deleted $2"
+        echo "DONE"
+        ;;
+    rollback) cmd_rollback "${2-}" ;;
+    cancel-rollback) cmd_cancel ;;
+    set) cmd_set "${2-}" "${3-}" ;;
+    own-folder)
+        # A disk formatted for Linux is mounted with a top folder only root can write to. Make the backup folder
+        # there and give it to the person (pkexec tells who). Only under the places removable disks are mounted.
+        need_root
+        path=${2-}
+        uid=${PKEXEC_UID-}
+        [[ $uid =~ ^[0-9]+$ && $uid -ge 1000 ]] || die "Run this through pkexec."
+        [[ $path =~ ^/(run/media|media|mnt)/ && $path != *..* ]] || die "That folder is not on a removable disk."
+        mkdir -p "$path" || die "The folder could not be made."
+        chown "$uid:$(id -g "$uid")" "$path" && chmod 0700 "$path"
+        logline "own-folder $path for $uid"
+        echo "DONE"
+        ;;
+    boot-restore) cmd_boot_restore ;;
+    *) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+esac
