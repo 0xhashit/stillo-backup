@@ -9,4 +9,4 @@ executable('stillo-backup', ['main.c', 'engine.c'],
   install: true)
 install_data('backup.css', install_dir: backup_share)
 install_data('org.stillo.Backup.desktop', install_dir: get_option('datadir') / 'applications')
-install_data('stillo-backup.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')
+install_data('org.stillo.Backup.svg', install_dir: get_option('datadir') / 'icons/hicolor/scalable/apps')

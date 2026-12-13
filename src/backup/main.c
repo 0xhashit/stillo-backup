@@ -1436,7 +1436,7 @@ static void activate(GtkApplication *app, gpointer d) {
 
     window = gtk_application_window_new(app);
     gtk_window_set_title(GTK_WINDOW(window), "Backups");
-    gtk_window_set_icon_name(GTK_WINDOW(window), "stillo-backup");
+    gtk_window_set_icon_name(GTK_WINDOW(window), "org.stillo.Backup");
     gtk_window_set_default_size(GTK_WINDOW(window), 1040, 700);
     add_class(window, "bk-window");
     GtkWidget *header = gtk_header_bar_new();

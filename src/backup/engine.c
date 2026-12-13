@@ -454,7 +454,7 @@ static void on_backup_line(const char *line, gpointer data) {
 }
 
 static void notify(const char *title, const char *body) {
-    const char *argv[] = {"notify-send", "--app-name=Backup", "--icon=stillo-backup", title, body, NULL};
+    const char *argv[] = {"notify-send", "--app-name=Backup", "--icon=org.stillo.Backup", title, body, NULL};
     g_spawn_async(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDOUT_TO_DEV_NULL | G_SPAWN_STDERR_TO_DEV_NULL,
                   NULL, NULL, NULL, NULL);
 }

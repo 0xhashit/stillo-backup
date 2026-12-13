@@ -1,3 +1,5 @@
+<img src="docs/readme/icon.svg" width="96" height="96" alt="">
+
 # Stillo Backups
 
 Encrypted, compressed file backups on a schedule (restic) with a timeline to restore from, and system restore points before every update (Btrfs snapshots or rsync copies) that you can roll back to from Settings or at boot.
