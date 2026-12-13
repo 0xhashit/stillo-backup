@@ -6,7 +6,7 @@ pkgrel=1
 pkgdesc='Stillo Backups: encrypted file backups on a schedule (restic) with a timeline to restore from, and system restore points before every update with rollback'
 arch=('x86_64')
 url='https://stillo.org'
-license=('custom:unknown')
+license=('Apache-2.0')
 depends=(stillo 'restic>=0.17' rsync gtk3 glib2 json-glib libsecret polkit pacman systemd util-linux)
 makedepends=(meson ninja pkgconf gtk3 json-glib libsecret)
 optdepends=(
@@ -37,4 +37,5 @@ build() {
 
 package() {
   meson install -C "$srcdir/build" --destdir "$pkgdir" --no-rebuild
+  install -Dm644 "$_tree/NOTICE" "$pkgdir/usr/share/licenses/$pkgname/NOTICE"
 }
