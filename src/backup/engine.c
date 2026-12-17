@@ -11,6 +11,7 @@
 #include <libsecret/secret.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
 #include <unistd.h>
@@ -52,6 +53,19 @@ BkConfig *bk_config_load(void) {
     c->uuid = get_str(k, "disk-uuid", NULL);
     c->subdir = get_str(k, "disk-folder", NULL);
     c->label = get_str(k, "disk-name", NULL);
+    /* Before 2026-12-15 a network share (no file-system UUID) was saved with its mount point as the "UUID", so the
+       disk was never found. Such a folder is found by its path. */
+    gboolean repaired = FALSE;
+    if (c->uuid && (strchr(c->uuid, '/') || !*c->uuid) && c->path) {
+        g_clear_pointer(&c->uuid, g_free);
+        g_clear_pointer(&c->subdir, g_free);
+        if (c->label && strchr(c->label, '/')) {
+            char *name = g_path_get_basename(c->label);
+            g_free(c->label);
+            c->label = name;
+        }
+        repaired = TRUE;
+    }
     c->encrypt = g_key_file_has_key(k, GROUP, "encrypt", NULL) ? g_key_file_get_boolean(k, GROUP, "encrypt", NULL) : TRUE;
     c->compression = get_str(k, "compression", "auto");
     c->schedule = get_str(k, "schedule", "hourly");
@@ -71,6 +85,14 @@ BkConfig *bk_config_load(void) {
         g_free(c->compression), c->compression = g_strdup("auto");
     if (!g_strv_contains((const char *const *)(const char *[]){"hourly", "daily", "weekly", "off", NULL}, c->schedule))
         g_free(c->schedule), c->schedule = g_strdup("hourly");
+    if (repaired) {
+        bk_config_save(c, NULL);
+        /* The "waiting" note came from the wrong check; the next run sets it again if the folder is really away. */
+        GKeyFile *st = bk_state_load();
+        if (g_key_file_remove_key(st, "status", "waiting-for-disk", NULL))
+            bk_state_save(st);
+        g_key_file_free(st);
+    }
     return c;
 }
 
@@ -654,42 +676,61 @@ int bk_cli_run(gboolean scheduled) {
 
 /* ---- setup ----------------------------------------------------------------------------------------------------- */
 
-/* The file system UUID and mount point of a folder, when it is on a disk other than the system's. */
+/* One field of a findmnt -P line (KEY="value", with \xNN escapes). */
+static char *findmnt_field(const char *line, const char *key) {
+    g_autofree char *needle = g_strdup_printf("%s=\"", key);
+    const char *p = NULL;
+    for (const char *q = line; (q = strstr(q, needle)); q++)
+        if (q == line || q[-1] == ' ') {
+            p = q + strlen(needle);
+            break;
+        }
+    if (!p)
+        return NULL;
+    GString *s = g_string_new(NULL);
+    for (; *p && *p != '"'; p++) {
+        if (p[0] == '\\' && p[1] == 'x' && g_ascii_isxdigit(p[2]) && g_ascii_isxdigit(p[3])) {
+            g_string_append_c(s, (char)(g_ascii_xdigit_value(p[2]) * 16 + g_ascii_xdigit_value(p[3])));
+            p += 3;
+        } else {
+            g_string_append_c(s, *p);
+        }
+    }
+    return g_string_free(s, FALSE);
+}
+
+/* The file system UUID and mount point of a folder, when it is on a disk other than the system's. A network share
+   or any other mount without a block device keeps no UUID: it is found by its path. */
 static void disk_of(const char *path, char **uuid, char **mount, char **label) {
     *uuid = *mount = *label = NULL;
-    const char *argv[] = {"findmnt", "-n", "-r", "-o", "UUID,TARGET,LABEL", "-T", path, NULL};
+    const char *argv[] = {"findmnt", "-n", "-P", "-o", "UUID,TARGET,LABEL,SOURCE", "-T", path, NULL};
     g_autofree char *out = NULL;
     if (!g_spawn_sync(NULL, (char **)argv, NULL, G_SPAWN_SEARCH_PATH | G_SPAWN_STDERR_TO_DEV_NULL, NULL, NULL, &out, NULL, NULL,
                       NULL) ||
         !out)
         return;
-    g_auto(GStrv) f = g_strsplit(g_strstrip(out), " ", 3);
-    if (g_strv_length(f) < 2)
+    /* Stacked mounts (an automount with the real mount on top) give several lines: the last one is on top. */
+    g_auto(GStrv) lines = g_strsplit(g_strstrip(out), "\n", -1);
+    guint n = g_strv_length(lines);
+    if (!n)
         return;
-    /* findmnt -r escapes spaces as \x20 */
-    for (int i = 0; f[i]; i++) {
-        GString *s = g_string_new(NULL);
-        for (const char *p = f[i]; *p; p++) {
-            if (p[0] == '\\' && p[1] == 'x' && g_ascii_isxdigit(p[2]) && g_ascii_isxdigit(p[3])) {
-                g_string_append_c(s, (char)(g_ascii_xdigit_value(p[2]) * 16 + g_ascii_xdigit_value(p[3])));
-                p += 3;
-            } else {
-                g_string_append_c(s, *p);
-            }
-        }
-        g_free(f[i]);
-        f[i] = g_string_free(s, FALSE);
-    }
+    const char *line = lines[n - 1];
+    g_autofree char *id = findmnt_field(line, "UUID"), *target = findmnt_field(line, "TARGET"),
+                    *name = findmnt_field(line, "LABEL"), *source = findmnt_field(line, "SOURCE");
+    if (!target || !*target)
+        return;
     /* The system's own disks are found by path; a second disk by its UUID, wherever it is mounted. */
-    const char *target = f[1];
-    if (*f[0] && !g_str_equal(target, "/") && !g_str_equal(target, "/home") && !g_str_has_prefix(target, "/boot")) {
-        *uuid = g_strdup(f[0]);
+    if (id && *id && source && g_str_has_prefix(source, "/dev/") && !g_str_equal(target, "/") &&
+        !g_str_equal(target, "/home") && !g_str_has_prefix(target, "/boot")) {
+        *uuid = g_strdup(id);
         *mount = g_strdup(target);
     }
-    *label = g_strdup(f[2] && *f[2] ? f[2] : (g_str_equal(target, "/") ? "This computer" : NULL));
-    if (!*label) {
+    if (name && *name)
+        *label = g_strdup(name);
+    else if (g_str_equal(target, "/"))
+        *label = g_strdup("This computer");
+    else
         *label = g_path_get_basename(target);
-    }
 }
 
 int bk_cli_setup(const char *path, gboolean encrypt, const char *compression) {
@@ -718,7 +759,10 @@ int bk_cli_setup(const char *path, gboolean encrypt, const char *compression) {
     g_clear_pointer(&c->uuid, g_free);
     g_clear_pointer(&c->subdir, g_free);
     g_clear_pointer(&c->label, g_free);
-    c->path = g_canonicalize_filename(path, NULL);
+    /* Resolve symbolic links (such as ~/NAS pointing at a share), so the path is relative to the real mount. */
+    char *real = realpath(path, NULL);
+    c->path = real ? g_strdup(real) : g_canonicalize_filename(path, NULL);
+    free(real);
     char *mount = NULL;
     disk_of(c->path, &c->uuid, &mount, &c->label);
     if (c->uuid && mount) {

@@ -31,6 +31,19 @@
 # Progress for the apps: "PROGRESS <fraction> <text>" lines, then "DONE" or "ERROR <message>".
 set -uo pipefail
 export LC_ALL=C
+backend=$(@LIBEXEC@/stillo-platform packages)
+case $backend in
+    apt|pacman) ;;
+    *) echo "ERROR Cannot identify the native package database."; exit 1 ;;
+esac
+package_list() {
+    if [[ $backend == apt ]]; then
+        (set -o pipefail; dpkg-query -W -f='${db:Status-Status} ${binary:Package} ${Version}\n' |
+            awk '$1 == "installed" {print $2, $3}')
+    else
+        pacman -Q
+    fi
+}
 
 conf=@SYSCONFDIR@/stillo/backup.conf
 state_dir=/var/lib/stillo-backup
@@ -167,6 +180,8 @@ excludes() {
 /var/tmp/*
 /var/log/*
 /var/cache/pacman/pkg/*
+/var/cache/apt/archives/*
+/boot/efi/*
 /var/lib/stillo-backup/*
 /var/lib/pacman/db.lck
 /var/lib/systemd/coredump/*
@@ -178,8 +193,12 @@ EOF
     mountpoint -q /boot && echo "/boot/*"
     mountpoint -q /efi && echo "/efi/*"
     # Subvolumes inside a Btrfs / are empty folders in its snapshots: leave their contents alone.
-    if [[ $(root_fs) == btrfs && $(root_subvol) == / ]]; then
-        btrfs subvolume list -o / 2>/dev/null | sed -n 's/.* path //p' | sed 's#^<FS_TREE>/##; s#^#/#; s#$#/*#'
+    if [[ $(root_fs) == btrfs ]]; then
+        local prefix; prefix=$(root_subvol)
+        btrfs subvolume list -o / 2>/dev/null | sed -n 's/.* path //p' | while IFS= read -r name; do
+            name=/${name#<FS_TREE>/}
+            [[ $name == "${prefix%/}/"* ]] && printf '/%s/*\n' "${name#"${prefix%/}/"}"
+        done
     fi
     return 0
 }
@@ -208,7 +227,7 @@ cmd_status() {
     echo "location=$location"
     echo "min_interval=$min_interval"
     echo "subvolume=$(root_subvol)"
-    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name; then
+    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name && mountpoint -q /home; then
         echo "rollback=swap"
     else
         echo "rollback=copy"
@@ -230,7 +249,11 @@ cmd_status() {
         echo "location_present=$([[ -d $location ]] && echo yes || echo no)"
     fi
     for other in snap-pac timeshift-autosnap; do
-        pacman -Qq "$other" &>/dev/null && echo "other=$other"
+        if [[ $backend == apt ]]; then
+            [[ $(dpkg-query -W -f='${db:Status-Status}' "$other" 2>/dev/null) == installed ]] && echo "other=$other"
+        else
+            pacman -Qq "$other" &>/dev/null && echo "other=$other"
+        fi
     done
     # Only the first lines of status are cheap; the count needs the store.
     if [[ -n $store ]]; then
@@ -276,7 +299,7 @@ cmd_changes() {
     fi
     # Each package whose version differs: "pkg NAME THEN NOW"; THEN "-" = installed later, NOW "-" = removed later.
     # A missing side is "-" (an empty field would merge with the next one when awk splits the line).
-    join -a1 -a2 -e - -o 0,1.2,2.2 <(sort "$list") <(pacman -Q | sort) |
+    join -a1 -a2 -e - -o 0,1.2,2.2 <(sort "$list") <(package_list | sort) |
         awk '$2 != $3 { printf "pkg %s %s %s\n", $1, $2, $3 }'
 }
 
@@ -284,12 +307,17 @@ cmd_changes() {
 
 save_extras() {
     local dir=$1
-    pacman -Q >"$dir/packages.txt" 2>/dev/null
+    package_list >"$dir/packages.txt" 2>/dev/null && [[ -s $dir/packages.txt ]] || die "Cannot save the package inventory."
+    echo "$backend" >"$dir/backend"
     mkdir -p "$state_dir/packages"
     cp "$dir/packages.txt" "$state_dir/packages/$(basename "$dir").txt"
     # Kernels and their boot images on a separate /boot (the EFI partition) are not in the snapshot.
     if mountpoint -q /boot; then
         mkdir -p "$dir/boot"
+        if [[ $backend == apt ]]; then
+            rsync -aHx --exclude=/efi/ /boot/ "$dir/boot/" || die "Cannot save the boot partition."
+            return
+        fi
         local f
         for f in /boot/vmlinuz-* /boot/initramfs-*.img /boot/*-ucode.img; do
             [[ -f $f && $f != *-fallback.img ]] && cp -a "$f" "$dir/boot/"
@@ -298,7 +326,7 @@ save_extras() {
 }
 
 describe_targets() {
-    # pacman passes the package names on stdin (NeedsTargets).
+    # Both transaction hooks pass package names on stdin.
     local verb=${1:-updating}
     local -a names=()
     local n
@@ -353,7 +381,9 @@ make_point() {
         local -a link=()
         [[ -n $prev && -d $prev/snapshot ]] && link=(--link-dest="$prev/snapshot")
         # -x: only the system disk; /boot is saved separately above.
-        if ! rsync -aHAXx --numeric-ids --delete "${link[@]}" --exclude-from=<(excludes) / "$dir/snapshot/" >>"$log" 2>&1; then
+        if rsync -aHAXx --numeric-ids --delete "${link[@]}" --exclude-from=<(excludes) / "$dir/snapshot/" >>"$log" 2>&1; then
+            :
+        else
             local rc=$?
             # 24: files vanished while copying, harmless for a running system.
             if ((rc != 24)); then
@@ -442,6 +472,10 @@ cmd_hook() {
 restore_boot_files() {
     local dir=$1
     [[ -d $dir/boot ]] && mountpoint -q /boot || return 0
+    if [[ $backend == apt ]]; then
+        rsync -aHx --exclude=/efi/ "$dir/boot/" /boot/ || die "Cannot restore the boot partition."
+        return
+    fi
     local f
     for f in "$dir"/boot/*; do
         [[ -f $f ]] && cp -a "$f" /boot/
@@ -456,8 +490,9 @@ cmd_rollback() {
     find_store
     local dir=$store/$id
     [[ -n $store && -f $dir/info && -d $dir/snapshot ]] || die "This restore point is missing."
+    [[ $(cat "$dir/backend" 2>/dev/null || echo pacman) == "$backend" ]] || die "This restore point belongs to another package system."
     logline "rollback $id requested"
-    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name; then
+    if [[ $mode == btrfs && $(root_subvol) != / ]] && mounted_by_name && mountpoint -q /home; then
         echo "PROGRESS 0.2 Making a restore point of the system as it is now"
         (make_point manual "Before going back to $(date -d @"$(info_get "$dir" time)" '+%-d %B %Y, %H:%M')") >/dev/null 2>&1 ||
             true
@@ -470,7 +505,7 @@ cmd_rollback() {
             die "The restore point could not be copied."
         fi
         # The snapshot was taken while pacman held its lock (the pacman hook).
-        rm -f "$top_mnt/$name/var/lib/pacman/db.lck"
+        [[ $backend == pacman ]] && rm -f "$top_mnt/$name/var/lib/pacman/db.lck"
         restore_boot_files "$dir"
         echo "swap $id" >"$pending"
         logline "rollback $id by swap, old system at $old"
@@ -513,14 +548,20 @@ cmd_boot_restore() {
         echo "stillo-backup: the restore point $id is missing; nothing was changed." >/dev/kmsg
         exit 75
     fi
+    [[ $(cat "$dir/backend" 2>/dev/null || echo pacman) == "$backend" ]] || exit 75
     echo "stillo-backup: going back to the restore point $id" >/dev/kmsg
     plymouth display-message --text="Going back to an earlier version of the system…" 2>/dev/null
     logline "boot-restore $id"
     rsync -aHAXx --numeric-ids --delete --exclude-from=<(excludes) "$dir/snapshot/" / >>"$log" 2>&1
     local rc=$?
+    if (( rc != 0 )); then
+        logline "boot-restore $id failed (rsync $rc)"
+        echo "$id $rc" >"$state_dir/restore-failed"
+        exit 1
+    fi
     restore_boot_files "$dir"
     # A restore point made by pacman's hook holds pacman's lock of that moment; nothing runs pacman now.
-    rm -f /var/lib/pacman/db.lck
+    [[ $backend == pacman ]] && rm -f /var/lib/pacman/db.lck
     sync
     logline "boot-restore $id finished ($rc)"
     echo "$id $rc" >"$state_dir/restored"

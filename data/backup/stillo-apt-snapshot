@@ -1,0 +1,31 @@
+#!/usr/bin/python3 -I
+"""Turn APT's pre-dpkg transaction stream into one restore point per upgrade/removal."""
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+
+def changes(lines):
+    first = next(lines, "").strip()
+    if first not in ("VERSION 2", "VERSION 3"):
+        # Old APT sends filenames only.
+        return "update", [Path(s.strip()).name.split("_")[0] for s in [first, *lines] if s.strip()]
+    for line in lines:
+        if not line.strip():
+            break
+    names = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 5 or fields[-1] == "**CONFIGURE**":
+            continue
+        if re.fullmatch(r"[a-z0-9][a-z0-9.+:-]*", fields[0]):
+            names[fields[0]] = fields[-1] == "**REMOVE**"
+    return ("remove" if all(names.values()) else "update"), list(names)
+
+
+if __name__ == "__main__":
+    action, names = changes(iter(sys.stdin))
+    if names and not Path("/etc/stillo-live").exists() and subprocess.call(["systemd-detect-virt", "--chroot", "--quiet"]):
+        subprocess.run([Path(__file__).with_name("stillo-backup-helper"), "hook", action],
+                       input="\n".join(names) + "\n", text=True)

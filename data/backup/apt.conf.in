@@ -1,0 +1,2 @@
+DPkg::Pre-Install-Pkgs { "@LIBEXEC@/stillo-apt-snapshot || true"; };
+DPkg::Tools::Options::@LIBEXEC@/stillo-apt-snapshot::Version "3";
