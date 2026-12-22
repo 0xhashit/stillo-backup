@@ -930,9 +930,12 @@ static GtkWidget *files_view(void) {
     for (unsigned i = 0; i < G_N_ELEMENTS(cols); i++) {
         GtkCellRenderer *r = gtk_cell_renderer_text_new();
         g_object_set(r, "xalign", cols[i].x, "xpad", 10, NULL);
-        if (cols[i].col == COL_NOTE)
-            g_object_set(r, "foreground-rgba", &(GdkRGBA){0.04, 0.52, 1.0, 1.0}, "scale", 0.9, NULL);
-        else
+        if (cols[i].col == COL_NOTE) {
+            GdkRGBA accent = {0.04, 0.52, 1.0, 1.0};
+            gtk_style_context_lookup_color(gtk_widget_get_style_context(tree), "theme_selected_bg_color",
+                                           &accent);
+            g_object_set(r, "foreground-rgba", &accent, "scale", 0.9, NULL);
+        } else
             g_object_set(r, "foreground-rgba", &(GdkRGBA){0.5, 0.5, 0.5, 1.0}, NULL);
         GtkTreeViewColumn *col = gtk_tree_view_column_new_with_attributes(cols[i].title, r, "text", cols[i].col, NULL);
         gtk_tree_view_column_set_sort_column_id(col, cols[i].sort);
