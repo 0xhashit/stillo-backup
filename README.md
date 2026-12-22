@@ -10,9 +10,13 @@ Encrypted, compressed file backups on a schedule (restic) with a timeline to res
 
 ## Install
 
-On Arch Linux or Manjaro, add Stillo's signed pacman repository once ([four steps on stillo.org](https://stillo.org/packages.html)), then:
+Add Stillo's signed package repository once ([steps on stillo.org](https://stillo.org/packages.html)), then install the package. On Arch Linux or Manjaro:
 
     sudo pacman -S stillo-backup
+
+On Ubuntu 24.04, Ubuntu 26.04 or Debian 13 (64-bit PCs):
+
+    sudo apt install stillo-backup
 
 [Stillo Linux](https://github.com/0xhashit/stillo-linux) comes with it. Set it up in Settings > Backup.
 
